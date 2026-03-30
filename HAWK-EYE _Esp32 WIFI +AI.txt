@@ -1,0 +1,151 @@
+#define BLYNK_PRINT Serial
+#define BLYNK_TEMPLATE_ID "TMPL3GTofNYI9"
+#define BLYNK_TEMPLATE_NAME "HAWK EYE"
+#define BLYNK_AUTH_TOKEN "meAp46tqKp-5iYd1lVQAfRiGYdXOkkwW"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <ESP32Servo.h>
+#include <LiquidCrystal_I2C.h>
+
+char ssid[] = "OPPO K13x 5G e9xe";
+char pass[] = "jemb7777";
+
+// Pins
+const int trigAir = 13;    const int echoAir = 12;
+const int trigWater = 14;  const int echoWater = 27;
+const int servoPin = 18;
+const int ledWifi = 2;     const int ledAir = 4;      
+const int ledWater = 15;   const int buzzer = 5;
+
+const float v_air = 0.0343;  const float v_water = 0.1480; 
+
+// Speed Tracking Variables
+float lastDistAir = 0, lastDistWater = 0;
+unsigned long lastTime = 0;
+unsigned long lcdTimer = 0;
+unsigned long lastLogTime = 0;
+
+Servo myServo;
+LiquidCrystal_I2C lcd(0x27, 16, 2); 
+
+// AI logic for Terminal Logs
+String getClassification(float dist, float speed, bool isAir) {
+  if (isAir) {
+    if (speed < 0.5) return "BIRD";
+    if (speed < 2.0) return "DRONE";
+    return "AIRCRAFT";
+  } else {
+    if (speed < 0.2) return "FISH";
+    if (speed < 1.0) return "DIVER";
+    return "SUBMARINE";
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(ledWifi, OUTPUT); pinMode(ledAir, OUTPUT); 
+  pinMode(ledWater, OUTPUT); pinMode(buzzer, OUTPUT);
+  
+  lcd.init(); lcd.backlight();
+  lcd.clear();
+  lcd.print("RADAR BOOTING...");
+
+  pinMode(trigAir, OUTPUT); pinMode(echoAir, INPUT);
+  pinMode(trigWater, OUTPUT); pinMode(echoWater, INPUT);
+  
+  myServo.setPeriodHertz(50);
+  myServo.attach(servoPin, 500, 2400); 
+  
+  WiFi.begin(ssid, pass);
+  Blynk.config(BLYNK_AUTH_TOKEN, "blynk.cloud", 80); 
+}
+
+float getDistance(int trig, int echo, float velocity) {
+  digitalWrite(trig, LOW); delayMicroseconds(2);
+  digitalWrite(trig, HIGH); delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  long duration = pulseIn(echo, HIGH, 25000); 
+  return (duration > 0) ? (duration * velocity) / 2 : 0;
+}
+
+void processDetection(int angle) {
+    Blynk.run();
+    myServo.write(angle);
+    
+    unsigned long currentTime = millis();
+    float timeDiff = (currentTime - lastTime) / 1000.0; 
+
+    float distAir = getDistance(trigAir, echoAir, v_air);
+    delay(15); 
+    float distWater = getDistance(trigWater, echoWater, v_water);
+
+    // Speed Calculations (m/s)
+    float speedAir = 0;
+    float speedWater = 0;
+    if (timeDiff > 0) {
+      if (distAir > 0 && lastDistAir > 0) speedAir = abs(distAir - lastDistAir) / 100.0 / timeDiff;
+      if (distWater > 0 && lastDistWater > 0) speedWater = abs(distWater - lastDistWater) / 100.0 / timeDiff;
+    }
+
+    bool airAlert = (distAir < 30 && distAir > 0);
+    bool waterAlert = (distWater < 87 && distWater > 0);
+
+    // --- LCD DISPLAY ---
+    if (currentTime - lcdTimer > 250) {
+        lcd.setCursor(0, 0);
+        lcd.print("A:"); lcd.print((int)distAir); lcd.print("cm ");
+        if (airAlert) lcd.print("!AIR "); else lcd.print("     ");
+
+        lcd.setCursor(0, 1);
+        lcd.print("W:"); lcd.print((int)distWater); lcd.print("cm ");
+        if (waterAlert) lcd.print("!WTR "); else lcd.print("     ");
+        
+        lcd.setCursor(12, 1);
+        lcd.print(angle); lcd.print((char)223);
+        lcdTimer = currentTime;
+    }
+
+    // --- BLYNK DASHBOARD UPDATES ---
+    if (Blynk.connected()) {
+        digitalWrite(ledWifi, HIGH);
+        Blynk.virtualWrite(V3, (int)distAir);
+        Blynk.virtualWrite(V4, (int)distWater);
+        Blynk.virtualWrite(V7, angle);
+        
+        // SPEED GAUGES (Remapped)
+        Blynk.virtualWrite(V1, speedAir);   // Air Speed Gauge
+        Blynk.virtualWrite(V10, speedWater); // Water Speed Gauge
+
+        // REAL-TIME TERMINAL LOGS
+        if ((airAlert || waterAlert) && (currentTime - lastLogTime > 2000)) {
+            bool currentAir = airAlert;
+            String type = getClassification(currentAir?distAir:distWater, currentAir?speedAir:speedWater, currentAir);
+            String prefix = currentAir ? "AIR" : "WATER";
+            
+            // Log Format: [!] AIR: DRONE | 25cm | 1.2m/s @ 90deg
+            String logMsg = "[!] " + prefix + ": " + type + " | " + String((int)(currentAir?distAir:distWater)) + "cm | " + String(currentAir?speedAir:speedWater, 1) + "m/s @" + String(angle) + "deg\n";
+            
+            Blynk.virtualWrite(V2, logMsg);
+            lastLogTime = currentTime;
+        }
+    } else {
+        digitalWrite(ledWifi, LOW);
+    }
+
+    // Hardware Alarms
+    digitalWrite(ledAir, airAlert ? HIGH : LOW);
+    digitalWrite(ledWater, waterAlert ? HIGH : LOW);
+    if (airAlert || waterAlert) {
+      if ((angle / 5) % 2 == 0) digitalWrite(buzzer, HIGH); else digitalWrite(buzzer, LOW);
+    } else { digitalWrite(buzzer, LOW); }
+
+    lastDistAir = distAir; 
+    lastDistWater = distWater;
+    lastTime = currentTime;
+}
+
+void loop() {
+  for (int angle = 0; angle <= 180; angle += 4) processDetection(angle);
+  for (int angle = 180; angle >= 0; angle -= 4) processDetection(angle);
+}
